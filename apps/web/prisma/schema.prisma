@@ -22,3 +22,14 @@ model PdfRecord {
 
   @@map("pdf_records")
 }
+
+model UrlRecord {
+  id        String   @id @default(uuid())
+  // Encoded directly in the QR (no /r/ redirect), so printed codes keep
+  // working even if this app is down or the row is deleted.
+  url       String
+  qrPath    String
+  createdAt DateTime @default(now())
+
+  @@map("url_records")
+}

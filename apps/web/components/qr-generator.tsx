@@ -5,6 +5,7 @@ import {
   useRef,
   useState,
   type Dispatch,
+  type FormEvent,
   type SetStateAction,
 } from "react"
 import {
@@ -12,6 +13,7 @@ import {
   CircleAlertIcon,
   CircleHelpIcon,
   FileWarningIcon,
+  GlobeIcon,
   LinkIcon,
   QrCodeIcon,
   RefreshCwIcon,
@@ -88,11 +90,18 @@ import { Input } from "@workspace/ui/components/input"
 import { ScrollArea } from "@workspace/ui/components/scroll-area"
 import { Skeleton } from "@workspace/ui/components/skeleton"
 import { Spinner } from "@workspace/ui/components/spinner"
+import {
+  Tabs,
+  TabsContent,
+  TabsList,
+  TabsTrigger,
+} from "@workspace/ui/components/tabs"
 import { toast } from "sonner"
 import { cn } from "@workspace/ui/lib/utils"
 
 import { FadeArc } from "@/components/fade-arc"
 import { useMediaQuery } from "@/hooks/use-media-query"
+import { MAX_URL_LENGTH, normalizeUrl } from "@/lib/url"
 
 type PdfRecord = {
   id: string
@@ -102,6 +111,41 @@ type PdfRecord = {
   qrPath: string
   size: number
   createdAt: string
+}
+
+type UrlRecord = {
+  id: string
+  url: string
+  qrPath: string
+  createdAt: string
+}
+
+// PDFs and URLs live in separate tables but share one list on screen.
+type QrRecord = (PdfRecord & { kind: "pdf" }) | (UrlRecord & { kind: "url" })
+
+// What the list, the search and the dialogs show as the record's name.
+function recordName(record: QrRecord): string {
+  return record.kind === "pdf"
+    ? record.originalName
+    : record.url.replace(/^https?:\/\//, "").replace(/\/$/, "")
+}
+
+// The link the QR encodes: a PDF goes through this app's short redirect, a
+// URL is encoded as-is.
+function recordLink(record: QrRecord): string {
+  return record.kind === "pdf"
+    ? `${window.location.origin}/r/${record.shortId}`
+    : record.url
+}
+
+function recordEndpoint(record: QrRecord): string {
+  return `/api/${record.kind === "pdf" ? "pdfs" : "urls"}/${record.id}`
+}
+
+async function fetchList<T>(path: string): Promise<T[]> {
+  const res = await fetch(path)
+  if (!res.ok) throw new Error(`GET ${path} ${res.status}`)
+  return res.json()
 }
 
 type PendingUploadState =
@@ -230,7 +274,7 @@ async function runUpload(
   file: File,
   controller: AbortController,
   setPendingUploads: Dispatch<SetStateAction<PendingUpload[]>>,
-  setRecords: Dispatch<SetStateAction<PdfRecord[]>>
+  setRecords: Dispatch<SetStateAction<QrRecord[]>>
 ) {
   const startedAt = Date.now()
   let realLoaded = 0
@@ -271,7 +315,7 @@ async function runUpload(
     }
 
     clearInterval(ticker)
-    setRecords((prev) => [record, ...prev])
+    setRecords((prev) => [{ ...record, kind: "pdf" }, ...prev])
     setPendingUploads((prev) => prev.filter((upload) => upload.id !== id))
     toast.success(`"${truncateFileName(record.originalName, 40)}" se subió`)
   } catch (err) {
@@ -402,19 +446,21 @@ async function shareRecordUrl(url: string, title: string) {
 // Shares the QR PNG itself (e.g. to forward for someone else to scan).
 // Falls back to opening the image in a new tab — from there it can be
 // long-pressed/saved — instead of silently doing nothing.
-async function shareRecordQrImage(record: PdfRecord) {
+async function shareRecordQrImage(record: QrRecord) {
+  const name = recordName(record)
+
   if (navigator.share) {
     try {
       const response = await fetch(record.qrPath)
       const blob = await response.blob()
       const file = new File(
         [blob],
-        `qr-${record.originalName.replace(/\.pdf$/i, "")}.png`,
+        `qr-${name.replace(/\.pdf$/i, "").replace(/[\\/?%*:|"<>]+/g, "-")}.png`,
         { type: blob.type || "image/png" }
       )
 
       if (navigator.canShare?.({ files: [file] })) {
-        await navigator.share({ files: [file], title: record.originalName })
+        await navigator.share({ files: [file], title: name })
         return
       }
     } catch (err) {
@@ -426,14 +472,14 @@ async function shareRecordQrImage(record: PdfRecord) {
 }
 
 export function QrGenerator() {
-  const [records, setRecords] = useState<PdfRecord[]>([])
+  const [records, setRecords] = useState<QrRecord[]>([])
   const [isLoadingList, setIsLoadingList] = useState(true)
   const [listError, setListError] = useState<string | null>(null)
   const [deletingIds, setDeletingIds] = useState<Set<string>>(new Set())
 
   const [pendingUploads, setPendingUploads] = useState<PendingUpload[]>([])
   const [isDraggingOver, setIsDraggingOver] = useState(false)
-  const [deleteTarget, setDeleteTarget] = useState<PdfRecord | null>(null)
+  const [deleteTarget, setDeleteTarget] = useState<QrRecord | null>(null)
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
   const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false)
   const [searchQuery, setSearchQuery] = useState("")
@@ -445,6 +491,10 @@ export function QrGenerator() {
   const fileInputRef = useRef<HTMLInputElement>(null)
   const pendingUploadsRef = useRef<PendingUpload[]>([])
   const searchInputRef = useRef<HTMLInputElement>(null)
+
+  const [urlInput, setUrlInput] = useState("")
+  const [urlError, setUrlError] = useState<string | null>(null)
+  const [isCreatingUrl, setIsCreatingUrl] = useState(false)
 
   // Cmd/Ctrl+F jumps straight to the search field (matches the ⌘F hint
   // shown next to it), taking over the browser's own "find in page" since
@@ -461,12 +511,19 @@ export function QrGenerator() {
   }, [])
 
   useEffect(() => {
-    fetch("/api/pdfs")
-      .then((res) => res.json())
-      .then((data: PdfRecord[]) => setRecords(data))
-      .catch(() =>
-        setListError("No se pudo cargar la lista de PDFs guardados.")
-      )
+    Promise.all([
+      fetchList<PdfRecord>("/api/pdfs"),
+      fetchList<UrlRecord>("/api/urls"),
+    ])
+      .then(([pdfs, urls]) => {
+        const all: QrRecord[] = [
+          ...pdfs.map((pdf) => ({ ...pdf, kind: "pdf" as const })),
+          ...urls.map((url) => ({ ...url, kind: "url" as const })),
+        ]
+        // ISO dates sort correctly as plain strings.
+        setRecords(all.sort((a, b) => b.createdAt.localeCompare(a.createdAt)))
+      })
+      .catch(() => setListError("No se pudo cargar la lista de códigos QR."))
       .finally(() => setIsLoadingList(false))
   }, [])
 
@@ -548,20 +605,51 @@ export function QrGenerator() {
     setPendingUploads((prev) => prev.filter((item) => item.id !== upload.id))
   }
 
-  async function handleDelete(record: PdfRecord) {
+  async function handleUrlSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+
+    const url = normalizeUrl(urlInput)
+    if (!url) {
+      setUrlError("Escribe una URL válida, por ejemplo ejemplo.com.")
+      return
+    }
+
+    setUrlError(null)
+    setIsCreatingUrl(true)
+    try {
+      const res = await fetch("/api/urls", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        throw new Error(data.error ?? "No se pudo generar el código QR.")
+      }
+      setRecords((prev) => [{ ...(data as UrlRecord), kind: "url" }, ...prev])
+      setUrlInput("")
+      toast.success("Código QR generado")
+    } catch (err) {
+      setUrlError(
+        err instanceof Error ? err.message : "No se pudo generar el código QR."
+      )
+    } finally {
+      setIsCreatingUrl(false)
+    }
+  }
+
+  async function handleDelete(record: QrRecord) {
     setDeletingIds((prev) => new Set(prev).add(record.id))
     try {
-      const res = await fetch(`/api/pdfs/${record.id}`, { method: "DELETE" })
+      const res = await fetch(recordEndpoint(record), { method: "DELETE" })
       if (!res.ok) {
         const data = await res.json().catch(() => ({}))
-        throw new Error(data.error ?? "No se pudo eliminar el PDF.")
+        throw new Error(data.error ?? "No se pudo eliminar.")
       }
       setRecords((prev) => prev.filter((r) => r.id !== record.id))
-      toast(`"${truncateFileName(record.originalName, 40)}" se eliminó`)
+      toast(`"${truncateFileName(recordName(record), 40)}" se eliminó`)
     } catch (err) {
-      toast.error(
-        err instanceof Error ? err.message : "No se pudo eliminar el PDF."
-      )
+      toast.error(err instanceof Error ? err.message : "No se pudo eliminar.")
     } finally {
       setDeletingIds((prev) => {
         const next = new Set(prev)
@@ -590,14 +678,19 @@ export function QrGenerator() {
       return next
     })
 
+    const targets = records.filter((record) => ids.includes(record.id))
     const results = await Promise.allSettled(
-      ids.map((id) => fetch(`/api/pdfs/${id}`, { method: "DELETE" }))
+      targets.map((record) =>
+        fetch(recordEndpoint(record), { method: "DELETE" })
+      )
     )
 
-    const deletedIds = ids.filter((_, index) => {
-      const result = results[index]
-      return result?.status === "fulfilled" && result.value.ok
-    })
+    const deletedIds = targets
+      .filter((_, index) => {
+        const result = results[index]
+        return result?.status === "fulfilled" && result.value.ok
+      })
+      .map((record) => record.id)
     const failedCount = ids.length - deletedIds.length
 
     setRecords((prev) => prev.filter((r) => !deletedIds.includes(r.id)))
@@ -611,15 +704,15 @@ export function QrGenerator() {
     if (deletedIds.length > 0) {
       toast(
         deletedIds.length === 1
-          ? "1 PDF se eliminó"
-          : `${deletedIds.length} PDFs se eliminaron`
+          ? "1 código QR se eliminó"
+          : `${deletedIds.length} códigos QR se eliminaron`
       )
     }
     if (failedCount > 0) {
       toast.error(
         failedCount === 1
-          ? "No se pudo eliminar 1 PDF."
-          : `No se pudieron eliminar ${failedCount} PDFs.`
+          ? "No se pudo eliminar 1 código QR."
+          : `No se pudieron eliminar ${failedCount} códigos QR.`
       )
     }
   }
@@ -629,7 +722,7 @@ export function QrGenerator() {
   )
   const filteredRecords = searchQuery.trim()
     ? records.filter((record) =>
-        record.originalName
+        recordName(record)
           .toLowerCase()
           .includes(searchQuery.trim().toLowerCase())
       )
@@ -646,130 +739,190 @@ export function QrGenerator() {
             <div>
               <CardTitle className="text-xl sm:text-2xl">GeneraQR</CardTitle>
               <CardDescription>
-                Solo PDF, hasta 25MB cada uno y puedes elegir varios a la vez.
+                Genera códigos QR para tus PDF o para cualquier enlace.
               </CardDescription>
             </div>
           </div>
         </CardHeader>
-        <CardContent className="flex flex-col gap-3">
-          <div
-            onDragOver={(event) => {
-              event.preventDefault()
-              setIsDraggingOver(true)
-            }}
-            onDragLeave={() => setIsDraggingOver(false)}
-            onDrop={(event) => {
-              event.preventDefault()
-              setIsDraggingOver(false)
-              handleFilesSelected(event.dataTransfer.files)
-            }}
-          >
-            <Empty
-              className={cn(
-                "gap-3 border border-dashed py-4 transition-colors",
-                isDraggingOver &&
-                  "border-green-600 bg-green-600/5 dark:border-green-400 dark:bg-green-400/5"
-              )}
-            >
-              <EmptyHeader className="gap-1.5">
-                <EmptyMedia>
-                  <PDF className="size-8" />
-                </EmptyMedia>
-                <EmptyTitle>Elige tus archivos o arrástralos aquí</EmptyTitle>
-              </EmptyHeader>
-              <EmptyContent>
-                <Button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
+        <CardContent>
+          <Tabs defaultValue="pdf">
+            <TabsList>
+              <TabsTrigger value="pdf">
+                <PDF />
+                PDF
+              </TabsTrigger>
+              <TabsTrigger value="url">
+                <GlobeIcon />
+                URL
+              </TabsTrigger>
+            </TabsList>
+            <TabsContent value="pdf" className="flex flex-col gap-3">
+              <div
+                onDragOver={(event) => {
+                  event.preventDefault()
+                  setIsDraggingOver(true)
+                }}
+                onDragLeave={() => setIsDraggingOver(false)}
+                onDrop={(event) => {
+                  event.preventDefault()
+                  setIsDraggingOver(false)
+                  handleFilesSelected(event.dataTransfer.files)
+                }}
+              >
+                <Empty
+                  className={cn(
+                    "gap-3 border border-dashed py-4 transition-colors",
+                    isDraggingOver &&
+                      "border-green-600 bg-green-600/5 dark:border-green-400 dark:bg-green-400/5"
+                  )}
                 >
-                  Buscar archivos
-                </Button>
-              </EmptyContent>
-            </Empty>
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="application/pdf,.pdf"
-              multiple
-              className="sr-only"
-              tabIndex={-1}
-              aria-hidden="true"
-              onChange={(event) => {
-                handleFilesSelected(event.target.files)
-                event.target.value = ""
-              }}
-            />
-          </div>
-
-          {pendingUploads.length > 0 ? (
-            <ScrollArea className="-mr-3 max-h-[62px] pr-3">
-              <div className="flex flex-col gap-4 p-0.5">
-                {pendingUploads.map((upload) => {
-                  return (
-                    <Attachment
-                      key={upload.id}
-                      state={upload.state.phase}
-                      className="w-full"
+                  <EmptyHeader className="gap-1.5">
+                    <EmptyMedia>
+                      <PDF className="size-8" />
+                    </EmptyMedia>
+                    <EmptyTitle>
+                      Elige tus archivos o arrástralos aquí
+                    </EmptyTitle>
+                  </EmptyHeader>
+                  <EmptyContent>
+                    <Button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
                     >
-                      <AttachmentMedia
-                        className={
-                          upload.state.phase === "error"
-                            ? "bg-destructive/10 text-destructive"
-                            : "bg-secondary text-secondary-foreground"
-                        }
-                      >
-                        {upload.state.phase === "error" ? (
-                          <FileWarningIcon />
-                        ) : (
-                          <FadeArc className="size-6 text-green-600 dark:text-green-400" />
-                        )}
-                      </AttachmentMedia>
-                      <AttachmentContent>
-                        <AttachmentTitle title={upload.file.name}>
-                          {truncateFileName(upload.file.name)}
-                        </AttachmentTitle>
-                        <AttachmentDescription>
-                          {upload.state.phase === "uploading"
-                            ? `${formatSize(upload.state.loaded)} de ${formatSize(upload.state.total)}`
-                            : upload.state.message}
-                        </AttachmentDescription>
-                      </AttachmentContent>
-                      <AttachmentActions>
-                        {upload.state.phase === "uploading" ? (
-                          <AttachmentAction
-                            type="button"
-                            aria-label={`Cancelar subida de ${upload.file.name}`}
-                            onClick={() => upload.controller?.abort()}
+                      Buscar archivos
+                    </Button>
+                  </EmptyContent>
+                </Empty>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="application/pdf,.pdf"
+                  multiple
+                  className="sr-only"
+                  tabIndex={-1}
+                  aria-hidden="true"
+                  onChange={(event) => {
+                    handleFilesSelected(event.target.files)
+                    event.target.value = ""
+                  }}
+                />
+              </div>
+
+              {pendingUploads.length > 0 ? (
+                <ScrollArea className="-mr-3 max-h-[62px] pr-3">
+                  <div className="flex flex-col gap-4 p-0.5">
+                    {pendingUploads.map((upload) => {
+                      return (
+                        <Attachment
+                          key={upload.id}
+                          state={upload.state.phase}
+                          className="w-full"
+                        >
+                          <AttachmentMedia
+                            className={
+                              upload.state.phase === "error"
+                                ? "bg-destructive/10 text-destructive"
+                                : "bg-secondary text-secondary-foreground"
+                            }
                           >
-                            <XIcon />
-                          </AttachmentAction>
-                        ) : (
-                          <>
-                            {upload.state.canRetry ? (
+                            {upload.state.phase === "error" ? (
+                              <FileWarningIcon />
+                            ) : (
+                              <FadeArc className="size-6 text-green-600 dark:text-green-400" />
+                            )}
+                          </AttachmentMedia>
+                          <AttachmentContent>
+                            <AttachmentTitle title={upload.file.name}>
+                              {truncateFileName(upload.file.name)}
+                            </AttachmentTitle>
+                            <AttachmentDescription>
+                              {upload.state.phase === "uploading"
+                                ? `${formatSize(upload.state.loaded)} de ${formatSize(upload.state.total)}`
+                                : upload.state.message}
+                            </AttachmentDescription>
+                          </AttachmentContent>
+                          <AttachmentActions>
+                            {upload.state.phase === "uploading" ? (
                               <AttachmentAction
                                 type="button"
-                                aria-label={`Reintentar subida de ${upload.file.name}`}
-                                onClick={() => retryUpload(upload)}
+                                aria-label={`Cancelar subida de ${upload.file.name}`}
+                                onClick={() => upload.controller?.abort()}
                               >
-                                <RefreshCwIcon />
+                                <XIcon />
                               </AttachmentAction>
-                            ) : null}
-                            <AttachmentAction
-                              type="button"
-                              aria-label={`Quitar ${upload.file.name}`}
-                              onClick={() => removePendingUpload(upload)}
-                            >
-                              <XIcon />
-                            </AttachmentAction>
-                          </>
-                        )}
-                      </AttachmentActions>
-                    </Attachment>
-                  )
-                })}
-              </div>
-            </ScrollArea>
-          ) : null}
+                            ) : (
+                              <>
+                                {upload.state.canRetry ? (
+                                  <AttachmentAction
+                                    type="button"
+                                    aria-label={`Reintentar subida de ${upload.file.name}`}
+                                    onClick={() => retryUpload(upload)}
+                                  >
+                                    <RefreshCwIcon />
+                                  </AttachmentAction>
+                                ) : null}
+                                <AttachmentAction
+                                  type="button"
+                                  aria-label={`Quitar ${upload.file.name}`}
+                                  onClick={() => removePendingUpload(upload)}
+                                >
+                                  <XIcon />
+                                </AttachmentAction>
+                              </>
+                            )}
+                          </AttachmentActions>
+                        </Attachment>
+                      )
+                    })}
+                  </div>
+                </ScrollArea>
+              ) : null}
+            </TabsContent>
+            <TabsContent value="url">
+              <form
+                noValidate
+                onSubmit={(event) => void handleUrlSubmit(event)}
+                className="flex flex-col gap-2"
+              >
+                <div className="flex gap-2">
+                  <Input
+                    type="url"
+                    inputMode="url"
+                    autoComplete="url"
+                    value={urlInput}
+                    maxLength={MAX_URL_LENGTH}
+                    disabled={isCreatingUrl}
+                    onChange={(event) => {
+                      setUrlInput(event.target.value)
+                      setUrlError(null)
+                    }}
+                    placeholder="https://ejemplo.com"
+                    aria-label="Dirección web"
+                    aria-invalid={urlError !== null}
+                    aria-describedby="url-help"
+                    className="flex-1"
+                  />
+                  <Button
+                    type="submit"
+                    disabled={isCreatingUrl || !urlInput.trim()}
+                  >
+                    {isCreatingUrl ? <FadeArc /> : <QrCodeIcon />}
+                    Generar
+                  </Button>
+                </div>
+                <p
+                  id="url-help"
+                  role={urlError ? "alert" : undefined}
+                  className={cn(
+                    "text-xs",
+                    urlError ? "text-destructive" : "text-muted-foreground"
+                  )}
+                >
+                  {urlError ?? "El QR lleva directamente a esta dirección."}
+                </p>
+              </form>
+            </TabsContent>
+          </Tabs>
         </CardContent>
       </Card>
 
@@ -812,8 +965,8 @@ export function QrGenerator() {
                 type="text"
                 value={searchQuery}
                 onChange={(event) => setSearchQuery(event.target.value)}
-                placeholder="Buscar PDFs..."
-                aria-label="Buscar PDFs guardados"
+                placeholder="Buscar..."
+                aria-label="Buscar códigos QR guardados"
                 className="h-full flex-1 border-0 bg-transparent p-0 shadow-none focus-visible:ring-0 dark:bg-transparent"
               />
               {searchQuery ? (
@@ -851,9 +1004,9 @@ export function QrGenerator() {
                 <EmptyMedia>
                   <StackedCardsIllustration />
                 </EmptyMedia>
-                <EmptyTitle>Sin PDFs por ahora</EmptyTitle>
+                <EmptyTitle>Sin códigos QR por ahora</EmptyTitle>
                 <EmptyDescription>
-                  Los archivos que subas arriba aparecerán aquí.
+                  Lo que generes arriba aparecerá aquí.
                 </EmptyDescription>
               </EmptyHeader>
             </Empty>
@@ -865,7 +1018,8 @@ export function QrGenerator() {
                 </EmptyMedia>
                 <EmptyTitle>Sin resultados</EmptyTitle>
                 <EmptyDescription>
-                  Ningún PDF coincide con &quot;{searchQuery.trim()}&quot;.
+                  Ningún resultado coincide con &quot;{searchQuery.trim()}
+                  &quot;.
                 </EmptyDescription>
               </EmptyHeader>
               <EmptyContent>
@@ -899,6 +1053,9 @@ export function QrGenerator() {
                   const isSelected = selectedIds.has(record.id)
                   const isSelectionMode = selectedIds.size > 0
                   const isDeleting = deletingIds.has(record.id)
+                  const name = recordName(record)
+                  const details =
+                    record.kind === "pdf" ? formatSize(record.size) : "Enlace"
 
                   return (
                     <Root
@@ -919,8 +1076,8 @@ export function QrGenerator() {
                             aria-pressed={isSelected}
                             aria-label={
                               isSelected
-                                ? `Deseleccionar ${record.originalName}`
-                                : `Seleccionar ${record.originalName}`
+                                ? `Deseleccionar ${name}`
+                                : `Seleccionar ${name}`
                             }
                             className={cn(
                               "bg-secondary text-secondary-foreground transition-opacity",
@@ -941,7 +1098,11 @@ export function QrGenerator() {
                               }
                             }}
                           >
-                            <PDF className="size-5" />
+                            {record.kind === "pdf" ? (
+                              <PDF className="size-5" />
+                            ) : (
+                              <GlobeIcon className="size-5" />
+                            )}
                           </AttachmentMedia>
                           {isSelected ? (
                             <span className="pointer-events-none absolute -right-1 -bottom-1 flex size-4 items-center justify-center rounded-full bg-primary text-primary-foreground ring-2 ring-card">
@@ -950,13 +1111,12 @@ export function QrGenerator() {
                           ) : null}
                         </div>
                         <AttachmentContent>
-                          <AttachmentTitle title={record.originalName}>
-                            {truncateFileName(record.originalName)}
+                          <AttachmentTitle title={name}>
+                            {truncateFileName(name)}
                           </AttachmentTitle>
                           <div className="flex min-w-0 items-center gap-1.5">
                             <AttachmentDescription className="flex-1 shrink-0 truncate">
-                              {formatSize(record.size)} ·{" "}
-                              {formatDate(record.createdAt)}
+                              {details} · {formatDate(record.createdAt)}
                             </AttachmentDescription>
                           </div>
                         </AttachmentContent>
@@ -964,7 +1124,7 @@ export function QrGenerator() {
                           <AttachmentActions>
                             <AttachmentAction
                               type="button"
-                              aria-label={`Eliminar ${record.originalName}`}
+                              aria-label={`Eliminar ${name}`}
                               disabled={deletingIds.has(record.id)}
                               onClick={() => setDeleteTarget(record)}
                             >
@@ -983,8 +1143,8 @@ export function QrGenerator() {
                             className="absolute inset-0 z-10 outline-none disabled:pointer-events-none"
                             aria-label={
                               isSelected
-                                ? `Deseleccionar ${record.originalName}`
-                                : `Seleccionar ${record.originalName}`
+                                ? `Deseleccionar ${name}`
+                                : `Seleccionar ${name}`
                             }
                             onClick={() => toggleSelected(record.id)}
                           />
@@ -992,7 +1152,7 @@ export function QrGenerator() {
                           <Trigger
                             render={
                               <AttachmentTrigger
-                                aria-label={`Ver código QR de ${record.originalName}`}
+                                aria-label={`Ver código QR de ${name}`}
                               />
                             }
                           />
@@ -1016,14 +1176,12 @@ export function QrGenerator() {
                           <span className="sr-only">Cerrar</span>
                         </Close>
                         <Header>
-                          <Title
-                            title={record.originalName}
-                            className="truncate"
-                          >
-                            {truncateFileName(record.originalName, 30)}
+                          <Title title={name} className="truncate">
+                            {truncateFileName(name, 30)}
                           </Title>
                           <Description>
-                            {formatSize(record.size)} · Subido el{" "}
+                            {details} ·{" "}
+                            {record.kind === "pdf" ? "Subido" : "Creado"} el{" "}
                             {formatDate(record.createdAt)}
                           </Description>
                         </Header>
@@ -1035,7 +1193,7 @@ export function QrGenerator() {
                         >
                           <QrImage
                             src={record.qrPath}
-                            alt={`Código QR de ${record.originalName}`}
+                            alt={`Código QR de ${name}`}
                           />
                         </div>
                         <div className="flex flex-col gap-1.5 px-4 pb-4">
@@ -1044,7 +1202,7 @@ export function QrGenerator() {
                           </span>
                           <div className="flex items-center gap-1 rounded-lg border border-input bg-muted/40 py-1.5 pr-1.5 pl-3">
                             <span className="flex-1 truncate text-xs text-muted-foreground">
-                              {`${window.location.origin}/r/${record.shortId}`}
+                              {recordLink(record)}
                             </span>
                             <Button
                               type="button"
@@ -1052,10 +1210,7 @@ export function QrGenerator() {
                               size="icon-sm"
                               aria-label="Compartir enlace"
                               onClick={() =>
-                                void shareRecordUrl(
-                                  `${window.location.origin}/r/${record.shortId}`,
-                                  record.originalName
-                                )
+                                void shareRecordUrl(recordLink(record), name)
                               }
                             >
                               <LinkIcon />
@@ -1073,12 +1228,18 @@ export function QrGenerator() {
                         </div>
                         <Footer className={isDesktop ? undefined : "pb-6"}>
                           <a
-                            href={record.pdfPath}
+                            href={
+                              record.kind === "pdf"
+                                ? record.pdfPath
+                                : record.url
+                            }
                             target="_blank"
                             rel="noopener noreferrer"
                             className={buttonVariants()}
                           >
-                            Abrir PDF
+                            {record.kind === "pdf"
+                              ? "Abrir PDF"
+                              : "Abrir enlace"}
                           </a>
                         </Footer>
                       </Content>
@@ -1092,7 +1253,8 @@ export function QrGenerator() {
         <CardFooter className="shrink-0 justify-between">
           {!isLoadingList && !listError ? (
             <span className="text-sm text-muted-foreground">
-              {records.length} {records.length === 1 ? "PDF" : "PDFs"}
+              {records.length}{" "}
+              {records.length === 1 ? "código QR" : "códigos QR"}
             </span>
           ) : (
             <span />
@@ -1118,14 +1280,21 @@ export function QrGenerator() {
             <AlertDialogMedia className="rounded-full bg-destructive/10 dark:bg-destructive/10">
               <CircleAlertIcon className="size-5 text-destructive" />
             </AlertDialogMedia>
-            <AlertDialogTitle>¿Eliminar este PDF?</AlertDialogTitle>
+            <AlertDialogTitle>
+              {deleteTarget?.kind === "url"
+                ? "¿Eliminar este enlace?"
+                : "¿Eliminar este PDF?"}
+            </AlertDialogTitle>
             <AlertDialogDescription>
               Se eliminará{" "}
               <span className="font-medium text-foreground">
-                &quot;{deleteTarget?.originalName}&quot;
+                &quot;{deleteTarget ? recordName(deleteTarget) : ""}&quot;
               </span>{" "}
               junto con su código QR de forma permanente. Esta acción no se
               puede deshacer.
+              {deleteTarget?.kind === "url"
+                ? " Los QR que ya hayas impreso o compartido seguirán abriendo el enlace."
+                : null}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -1151,15 +1320,15 @@ export function QrGenerator() {
             </AlertDialogMedia>
             <AlertDialogTitle>
               ¿Eliminar {selectedIds.size}{" "}
-              {selectedIds.size === 1 ? "PDF" : "PDFs"}?
+              {selectedIds.size === 1 ? "código QR" : "códigos QR"}?
             </AlertDialogTitle>
             <AlertDialogDescription>
               Se{" "}
               {selectedIds.size === 1
-                ? "eliminará el archivo seleccionado"
-                : "eliminarán los archivos seleccionados"}{" "}
-              junto con sus códigos QR de forma permanente. Esta acción no se
-              puede deshacer.
+                ? "eliminará el elemento seleccionado"
+                : "eliminarán los elementos seleccionados"}{" "}
+              de forma permanente, con sus archivos. Esta acción no se puede
+              deshacer. Los QR de enlaces ya impresos seguirán funcionando.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
